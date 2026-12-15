@@ -4,8 +4,13 @@
 namespace llmcc {
 namespace {
 
-ModelIR build_qwen2(int n_layers) {
+ModelIR build_qwen2(const ModelConfig& cfg) {
     GraphBuilder g("qwen2");
+
+    // 显式计算并声明当前架构的 KV Cache 规格（层数、kv_dim、上下文长度、F16 精度）
+    const int head_dim = cfg.n_embd / cfg.n_head;
+    const int kv_dim   = head_dim * cfg.n_head_kv;
+    auto kv = g.kv_cache("kv", cfg.n_layer, kv_dim, cfg.n_ctx, DType::F16);
 
     auto x   = g.var("x");
     auto xb  = g.var("xb");
@@ -18,7 +23,7 @@ ModelIR build_qwen2(int n_layers) {
 
     g.tokens >> embedding("token_embd.weight") >> x;
 
-    g.for_each_layer(n_layers, [&](int l) {
+    g.for_each_layer(cfg.n_layer, [&](int l) {
         auto L = [&](const char* s) { return GraphBuilder::layer_name(l, s); };
 
         x   >> rmsnorm(L("attn_norm.weight")) >> xb;
@@ -27,7 +32,7 @@ ModelIR build_qwen2(int n_layers) {
         xb  >> linear(L("attn_v.weight"), L("attn_v.bias")) >> v;
         q   >> rope_neox() >> q;
         k   >> rope_neox() >> k;
-        q   >> gqa_attention(k, v) >> xb;
+        q   >> gqa_attention(k, v, kv) >> xb;
         xb  >> linear(L("attn_output.weight")) >> xb2;
         xb2 >> residual_add(x);
 

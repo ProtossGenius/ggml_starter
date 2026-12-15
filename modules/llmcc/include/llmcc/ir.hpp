@@ -1,6 +1,7 @@
 // FILE_PATH: /home/fakename/workspace/ggml_starter/modules/llmcc/include/llmcc/ir.hpp
 /**
- * llmcc/ir.hpp - 模型结构化描述 IR、动态槽位 >> DSL、架构注册表与算子编译期分发
+ * llmcc/ir.hpp - 模型结构化描述 IR、显式 KV Cache 声明、动态槽位 >> DSL、
+ *                架构注册表与算子编译期分发
  */
 #pragma once
 
@@ -12,9 +13,39 @@
 namespace llmcc {
 
 // ============================================================================
+// 0. 基础数据类型与模型超参数（供构图函数与后端共享）
+// ============================================================================
+enum class DType {
+    F32,
+    F16,
+};
+
+struct ModelConfig {
+    std::string arch;
+    int   n_embd    = 0;
+    int   n_ff      = 0;
+    int   n_layer   = 0;
+    int   n_head    = 0;
+    int   n_head_kv = 0;
+    int   n_vocab   = 0;
+    int   n_ctx     = 512;
+    float rms_eps   = 1e-6f;
+    float rope_base = 1000000.0f;
+    int   bos_id    = 151643;
+    int   eos_id    = 151645;
+};
+
+// 显式 KV Cache 描述（由构图代码 build_xxx 声明，后端按此规格分配）
+struct KvCacheSpec {
+    std::string name;
+    int         n_layers = 0;
+    int         kv_dim   = 0;
+    int         n_ctx    = 0;
+    DType       dtype    = DType::F16;
+};
+
+// ============================================================================
 // 1. 算子统一清单（X-Macro）
-//    新增算子只需在此处加一行 X(NEW_OP)，所有后端在编译期会被强制要求实现
-//    op_NEW_OP(const OpNode&, ExecCtx&)，否则编译直接失败。
 // ============================================================================
 #define LLMCC_OP_LIST(X) \
     X(EMBEDDING)         \
@@ -33,21 +64,21 @@ enum class OpType {
 
 struct OpNode {
     OpType      op;
-    int         layer_idx = -1; // -1 表示非层内全局算子
+    int         layer_idx = -1;
     std::string in0;
     std::string in1;
     std::string in2;
     std::string out;
-    std::string weight;
+    std::string weight; // 对于 GQA_ATTENTION，存放绑定的 kv_cache 名称
     std::string bias;
 };
 
 struct ModelIR {
-    std::string         arch_name;
-    std::vector<OpNode> ops;
+    std::string              arch_name;
+    std::vector<KvCacheSpec> kv_caches;
+    std::vector<OpNode>      ops;
 };
 
-// 编译期算子分发器：若 Handler 缺少任意 op_<NAME> 成员函数，编译立即失败
 template <typename Handler, typename ExecCtx>
 inline void dispatch_op(Handler& handler, const OpNode& node, ExecCtx& ctx) {
     switch (node.op) {
@@ -61,11 +92,11 @@ inline void dispatch_op(Handler& handler, const OpNode& node, ExecCtx& ctx) {
 }
 
 // ============================================================================
-// 2. 架构注册表（新增模型架构无需修改 Model::init）
+// 2. 架构注册表
 // ============================================================================
 class ArchRegistry {
 public:
-    using BuilderFn = std::function<ModelIR(int n_layers)>;
+    using BuilderFn = std::function<ModelIR(const ModelConfig& cfg)>;
 
     static ArchRegistry& instance() {
         static ArchRegistry reg;
@@ -76,10 +107,10 @@ public:
         builders_[arch_name] = std::move(fn);
     }
 
-    bool build(const std::string& arch_name, int n_layers, ModelIR& out_ir) const {
+    bool build(const std::string& arch_name, const ModelConfig& cfg, ModelIR& out_ir) const {
         auto it = builders_.find(arch_name);
         if (it == builders_.end()) return false;
-        out_ir = it->second(n_layers);
+        out_ir = it->second(cfg);
         return true;
     }
 
@@ -99,7 +130,7 @@ struct ArchRegistrar {
     static ::llmcc::ArchRegistrar LLMCC_CONCAT(_llmcc_arch_reg_, __LINE__)(ARCH_NAME, BUILDER_FN)
 
 // ============================================================================
-// 3. C++ `>>` 声明式构图 DSL（支持任意动态槽位）
+// 3. C++ `>>` 声明式构图 DSL（动态槽位 + 显式 KV Cache）
 // ============================================================================
 struct GraphBuilder;
 
@@ -108,11 +139,15 @@ struct Slot {
     std::string   name;
 };
 
+struct KvCacheHandle {
+    std::string name;
+};
+
 struct EmbeddingDesc { std::string weight; };
 struct RmsNormDesc   { std::string weight; };
 struct LinearDesc    { std::string weight; std::string bias; };
 struct RopeNeoxDesc  {};
-struct GqaAttnDesc   { std::string k_slot; std::string v_slot; };
+struct GqaAttnDesc   { std::string k_slot; std::string v_slot; std::string kv_name; };
 struct SwiGLUDesc    { std::string gate_slot; };
 struct ResidualDesc  { std::string target_slot; };
 
@@ -120,7 +155,9 @@ inline EmbeddingDesc embedding(const std::string& w) { return {w}; }
 inline RmsNormDesc   rmsnorm(const std::string& w) { return {w}; }
 inline LinearDesc    linear(const std::string& w, const std::string& b = "") { return {w, b}; }
 inline RopeNeoxDesc  rope_neox() { return {}; }
-inline GqaAttnDesc   gqa_attention(const Slot& k, const Slot& v) { return {k.name, v.name}; }
+inline GqaAttnDesc   gqa_attention(const Slot& k, const Slot& v, const KvCacheHandle& kv) {
+    return {k.name, v.name, kv.name};
+}
 inline SwiGLUDesc    swiglu(const Slot& gate) { return {gate.name}; }
 inline ResidualDesc  residual_add(const Slot& target) { return {target.name}; }
 
@@ -128,13 +165,18 @@ struct GraphBuilder {
     ModelIR ir;
     int     current_layer = -1;
 
-    // 仅保留标准输入/输出入口槽位，其余中间槽位全部通过 var("...") 按需创建
     Slot tokens{this, "tokens"};
     Slot logits{this, "logits"};
 
     explicit GraphBuilder(const std::string& arch) { ir.arch_name = arch; }
 
     Slot var(const std::string& name) { return Slot{this, name}; }
+
+    // 在构图阶段显式声明 KV Cache 规格（层数、kv_dim、最大上下文长度、存储精度）
+    KvCacheHandle kv_cache(const std::string& name, int n_layers, int kv_dim, int n_ctx, DType dtype = DType::F16) {
+        ir.kv_caches.push_back(KvCacheSpec{name, n_layers, kv_dim, n_ctx, dtype});
+        return KvCacheHandle{name};
+    }
 
     void emit(OpNode node) {
         node.layer_idx = current_layer;
@@ -186,7 +228,7 @@ inline Slot operator>>(const PendingOp<RopeNeoxDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<GqaAttnDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::GQA_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", ""});
+    p.in.graph->emit({OpType::GQA_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, p.desc.kv_name, ""});
     return out;
 }
 

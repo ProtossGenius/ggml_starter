@@ -9,21 +9,6 @@
 
 namespace llmcc {
 
-struct ModelConfig {
-    std::string arch;
-    int   n_embd      = 0;
-    int   n_ff        = 0;
-    int   n_layer     = 0;
-    int   n_head      = 0;
-    int   n_head_kv   = 0;
-    int   n_vocab     = 0;
-    int   n_ctx       = 512;
-    float rms_eps     = 1e-6f;
-    float rope_base   = 1000000.0f;
-    int   bos_id      = 151643;
-    int   eos_id      = 151645;
-};
-
 struct VocabData {
     std::vector<std::string> tokens;
     std::vector<float>       scores;
@@ -43,6 +28,9 @@ public:
                            int         max_ctx,
                            ModelConfig& out_cfg,
                            VocabData&   out_vocab) = 0;
+
+    // 根据 ModelIR 中显式声明的 kv_caches 规格分配 KV Cache
+    virtual bool init_kv(const ModelIR& ir) = 0;
 
     // 清空 KV Cache（开始新会话前调用）
     virtual void reset_kv() = 0;

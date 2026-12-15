@@ -15,11 +15,11 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     }
     if (!custom_ir.ops.empty()) {
         ir_ = custom_ir;
-    } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_.n_layer, ir_)) {
+    } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, ir_)) {
         std::fprintf(stderr, "[llmcc] Unregistered arch '%s' and no custom IR provided\n", cfg_.arch.c_str());
         return false;
     }
-    return true;
+    return backend_->init_kv(ir_);
 }
 
 void Model::set_generation_params(float temperature, int max_new_tokens) {

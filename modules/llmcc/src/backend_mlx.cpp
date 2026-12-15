@@ -16,6 +16,7 @@ public:
         return false;
     }
 
+    bool init_kv(const ModelIR& /*ir*/) override { return true; }
     void reset_kv() override {}
 
     bool execute(const ModelIR& ir, const std::vector<int32_t>& /*tokens*/,

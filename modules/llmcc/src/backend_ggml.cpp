@@ -137,28 +137,43 @@ public:
         std::fclose(fp);
         gguf_free(gctx);
 
-        // 4. 优化 2：在 GPU 上分配 F16 KV Cache（显存带宽减半）
-        const int head_dim = cfg_.n_embd / cfg_.n_head;
-        const int kv_dim   = head_dim * cfg_.n_head_kv;
+        allocr_        = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+        decode_allocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+        return true;
+    }
+
+    bool init_kv(const ModelIR& ir) override {
+        if (kv_buf_) { ggml_backend_buffer_free(kv_buf_); kv_buf_ = nullptr; }
+        if (kv_ctx_) { ggml_free(kv_ctx_); kv_ctx_ = nullptr; }
+        kv_banks_.clear();
+
+        size_t total_tensors = 0;
+        for (const auto& spec : ir.kv_caches) {
+            total_tensors += static_cast<size_t>(spec.n_layers) * 2;
+        }
+        if (total_tensors == 0) return true;
 
         ggml_init_params kv_params = {
-            /* .mem_size   = */ ggml_tensor_overhead() * static_cast<size_t>(cfg_.n_layer * 2 + 4),
+            /* .mem_size   = */ ggml_tensor_overhead() * (total_tensors + 4),
             /* .mem_buffer = */ nullptr,
             /* .no_alloc   = */ true,
         };
         kv_ctx_ = ggml_init(kv_params);
-        k_cache_.resize(cfg_.n_layer);
-        v_cache_.resize(cfg_.n_layer);
-        for (int l = 0; l < cfg_.n_layer; ++l) {
-            k_cache_[l] = ggml_new_tensor_2d(kv_ctx_, GGML_TYPE_F16, kv_dim, cfg_.n_ctx);
-            v_cache_[l] = ggml_new_tensor_2d(kv_ctx_, GGML_TYPE_F16, kv_dim, cfg_.n_ctx);
+
+        for (const auto& spec : ir.kv_caches) {
+            KvBank bank;
+            bank.dtype = (spec.dtype == DType::F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+            bank.k.resize(spec.n_layers);
+            bank.v.resize(spec.n_layers);
+            for (int l = 0; l < spec.n_layers; ++l) {
+                bank.k[l] = ggml_new_tensor_2d(kv_ctx_, bank.dtype, spec.kv_dim, spec.n_ctx);
+                bank.v[l] = ggml_new_tensor_2d(kv_ctx_, bank.dtype, spec.kv_dim, spec.n_ctx);
+            }
+            kv_banks_[spec.name] = std::move(bank);
         }
         kv_buf_ = ggml_backend_alloc_ctx_tensors(kv_ctx_, backend_);
         reset_kv();
-
-        allocr_        = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        decode_allocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        return true;
+        return kv_buf_ != nullptr;
     }
 
     void reset_kv() override {
@@ -237,35 +252,37 @@ public:
 
     void op_GQA_ATTENTION(const OpNode& node, ExecCtx& c) {
         const int l = node.layer_idx;
+        auto& bank  = kv_banks_.at(node.weight);
+        ggml_tensor* k_layer = bank.k[l];
+        ggml_tensor* v_layer = bank.v[l];
+
         ggml_tensor* q_cur  = c.slots[node.in0]; // [head_dim, n_head, n_tokens]
         ggml_tensor* k_cur  = c.slots[node.in1]; // [head_dim, n_head_kv, n_tokens]
         ggml_tensor* v_cur  = c.slots[node.in2]; // [kv_dim, n_tokens]
         ggml_tensor* k_flat = ggml_reshape_2d(c.ctx, k_cur, c.kv_dim, c.n_tokens);
 
-        // 写入 F16 KV Cache
+        // 写入 KV Cache（按 IR 声明的 bank 与 dtype）
         if (c.is_static_decode) {
-            // 优化 3：Decode 静态图通过 ggml_set_rows 按运行时 pos 动态写入，图结构完全固定
-            ggml_build_forward_expand(c.gf, ggml_set_rows(c.ctx, k_cache_[l], k_flat, c.inp_pos_i64));
-            ggml_build_forward_expand(c.gf, ggml_set_rows(c.ctx, v_cache_[l], v_cur,  c.inp_pos_i64));
+            ggml_build_forward_expand(c.gf, ggml_set_rows(c.ctx, k_layer, k_flat, c.inp_pos_i64));
+            ggml_build_forward_expand(c.gf, ggml_set_rows(c.ctx, v_layer, v_cur,  c.inp_pos_i64));
         } else {
-            ggml_tensor* k_dst = ggml_view_2d(c.ctx, k_cache_[l], c.kv_dim, c.n_tokens,
-                                              k_cache_[l]->nb[1],
-                                              static_cast<size_t>(c.n_past) * k_cache_[l]->nb[1]);
-            ggml_tensor* v_dst = ggml_view_2d(c.ctx, v_cache_[l], c.kv_dim, c.n_tokens,
-                                              v_cache_[l]->nb[1],
-                                              static_cast<size_t>(c.n_past) * v_cache_[l]->nb[1]);
+            ggml_tensor* k_dst = ggml_view_2d(c.ctx, k_layer, c.kv_dim, c.n_tokens,
+                                              k_layer->nb[1],
+                                              static_cast<size_t>(c.n_past) * k_layer->nb[1]);
+            ggml_tensor* v_dst = ggml_view_2d(c.ctx, v_layer, c.kv_dim, c.n_tokens,
+                                              v_layer->nb[1],
+                                              static_cast<size_t>(c.n_past) * v_layer->nb[1]);
             ggml_build_forward_expand(c.gf, ggml_cpy(c.ctx, k_flat, k_dst));
             ggml_build_forward_expand(c.gf, ggml_cpy(c.ctx, v_cur,  v_dst));
         }
 
-        // 优化 2 & 4：使用 ggml_flash_attn_ext 直接消费 F16 K/V 视图，彻底消除 v_all 转置拷贝
-        const size_t head_stride = static_cast<size_t>(c.head_dim) * ggml_type_size(GGML_TYPE_F16);
-        ggml_tensor* k_all = ggml_view_3d(c.ctx, k_cache_[l], c.head_dim, cfg_.n_head_kv, c.n_kv_view,
-                                          head_stride, k_cache_[l]->nb[1], 0);
+        const size_t head_stride = static_cast<size_t>(c.head_dim) * ggml_type_size(bank.dtype);
+        ggml_tensor* k_all = ggml_view_3d(c.ctx, k_layer, c.head_dim, cfg_.n_head_kv, c.n_kv_view,
+                                          head_stride, k_layer->nb[1], 0);
         k_all = ggml_permute(c.ctx, k_all, 0, 2, 1, 3); // [head_dim, n_kv_view, n_head_kv]
 
-        ggml_tensor* v_all = ggml_view_3d(c.ctx, v_cache_[l], c.head_dim, cfg_.n_head_kv, c.n_kv_view,
-                                          head_stride, v_cache_[l]->nb[1], 0);
+        ggml_tensor* v_all = ggml_view_3d(c.ctx, v_layer, c.head_dim, cfg_.n_head_kv, c.n_kv_view,
+                                          head_stride, v_layer->nb[1], 0);
         v_all = ggml_permute(c.ctx, v_all, 0, 2, 1, 3); // [head_dim, n_kv_view, n_head_kv]
 
         ggml_tensor* q_perm = ggml_permute(c.ctx, q_cur, 0, 2, 1, 3); // [head_dim, n_tokens, n_head]
@@ -429,8 +446,7 @@ private:
         if (weight_buf_)    { ggml_backend_buffer_free(weight_buf_); weight_buf_    = nullptr; }
         if (weight_ctx_)    { ggml_free(weight_ctx_);                weight_ctx_    = nullptr; }
         weights_.clear();
-        k_cache_.clear();
-        v_cache_.clear();
+        kv_banks_.clear();
         decode_mask_host_.clear();
     }
 
@@ -452,10 +468,15 @@ private:
     ggml_tensor*             decode_logits_      = nullptr;
     std::vector<ggml_fp16_t> decode_mask_host_;
 
+    struct KvBank {
+        ggml_type                 dtype = GGML_TYPE_F16;
+        std::vector<ggml_tensor*> k;
+        std::vector<ggml_tensor*> v;
+    };
+
     ModelConfig                                   cfg_;
     std::unordered_map<std::string, ggml_tensor*> weights_;
-    std::vector<ggml_tensor*>                     k_cache_;
-    std::vector<ggml_tensor*>                     v_cache_;
+    std::unordered_map<std::string, KvBank>       kv_banks_;
 };
 
 std::unique_ptr<Backend> create_backend() {
