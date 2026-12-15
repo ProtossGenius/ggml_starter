@@ -15,10 +15,8 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     }
     if (!custom_ir.ops.empty()) {
         ir_ = custom_ir;
-    } else if (cfg_.arch == "qwen2") {
-        ir_ = ModelIR::from_qwen2(cfg_.n_layer);
-    } else {
-        std::fprintf(stderr, "[llmcc] Unsupported arch without custom IR: %s\n", cfg_.arch.c_str());
+    } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_.n_layer, ir_)) {
+        std::fprintf(stderr, "[llmcc] Unregistered arch '%s' and no custom IR provided\n", cfg_.arch.c_str());
         return false;
     }
     return true;

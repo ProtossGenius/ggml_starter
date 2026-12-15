@@ -1,39 +1,34 @@
 // FILE_PATH: /home/fakename/workspace/ggml_starter/modules/llmcc/include/llmcc/ir.hpp
 /**
- * llmcc/ir.hpp - 模型结构化描述 IR 与 C++ `>>` 声明式构图 DSL
- *
- * 用法示例（在 Model 外部声明 Qwen2 计算图，支持 Prefill 批处理与 KV Cache）：
- *   GraphBuilder g("qwen2");
- *   g.tokens >> embedding("token_embd.weight") >> g.x;
- *   g.for_each_layer([&](auto& L) {
- *       g.x   >> rmsnorm(L("blk.{i}.attn_norm.weight")) >> g.xb;
- *       g.xb  >> linear(L("blk.{i}.attn_q.weight"), L("blk.{i}.attn_q.bias")) >> g.q;
- *       g.xb  >> linear(L("blk.{i}.attn_k.weight"), L("blk.{i}.attn_k.bias")) >> g.k;
- *       g.xb  >> linear(L("blk.{i}.attn_v.weight"), L("blk.{i}.attn_v.bias")) >> g.v;
- *       g.q   >> rope_neox() >> g.q;
- *       g.k   >> rope_neox() >> g.k;
- *       g.q   >> gqa_attention(g.k, g.v) >> g.xb;
- *       g.xb  >> linear(L("blk.{i}.attn_output.weight")) >> g.xb2;
- *       g.xb2 >> residual_add(g.x);
- *       ...
- *   });
+ * llmcc/ir.hpp - 模型结构化描述 IR、动态槽位 >> DSL、架构注册表与算子编译期分发
  */
 #pragma once
 
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llmcc {
 
+// ============================================================================
+// 1. 算子统一清单（X-Macro）
+//    新增算子只需在此处加一行 X(NEW_OP)，所有后端在编译期会被强制要求实现
+//    op_NEW_OP(const OpNode&, ExecCtx&)，否则编译直接失败。
+// ============================================================================
+#define LLMCC_OP_LIST(X) \
+    X(EMBEDDING)         \
+    X(RMS_NORM)          \
+    X(LINEAR)            \
+    X(ROPE_NEOX)         \
+    X(GQA_ATTENTION)     \
+    X(SWIGLU)            \
+    X(RESIDUAL_ADD)
+
 enum class OpType {
-    EMBEDDING,     // tokens -> x
-    RMS_NORM,      // in -> out (param: weight_name)
-    LINEAR,        // in -> out (param: weight_name, optional bias_name)
-    ROPE_NEOX,     // in -> out (Qwen2 / NeoX half-split RoPE)
-    GQA_ATTENTION, // q + k + v + KV Cache -> out (支持 Prefill 因果掩码与 Decode)
-    SWIGLU,        // gate(hb) * silu + up(hb2) -> out
-    RESIDUAL_ADD,  // dst = dst + src
+#define LLMCC_ENUM_ITEM(NAME) NAME,
+    LLMCC_OP_LIST(LLMCC_ENUM_ITEM)
+#undef LLMCC_ENUM_ITEM
 };
 
 struct OpNode {
@@ -50,15 +45,62 @@ struct OpNode {
 struct ModelIR {
     std::string         arch_name;
     std::vector<OpNode> ops;
-
-    // 预留：未来可直接从外部 .llmcc 文本文件解析生成 ModelIR
-    static ModelIR from_qwen2(int n_layers);
 };
 
-// ----------------------------------------------------------------------------
-// C++ `>>` 声明式构图 DSL
-// ----------------------------------------------------------------------------
+// 编译期算子分发器：若 Handler 缺少任意 op_<NAME> 成员函数，编译立即失败
+template <typename Handler, typename ExecCtx>
+inline void dispatch_op(Handler& handler, const OpNode& node, ExecCtx& ctx) {
+    switch (node.op) {
+#define LLMCC_DISPATCH_CASE(NAME) \
+    case OpType::NAME:            \
+        handler.op_##NAME(node, ctx); \
+        break;
+        LLMCC_OP_LIST(LLMCC_DISPATCH_CASE)
+#undef LLMCC_DISPATCH_CASE
+    }
+}
 
+// ============================================================================
+// 2. 架构注册表（新增模型架构无需修改 Model::init）
+// ============================================================================
+class ArchRegistry {
+public:
+    using BuilderFn = std::function<ModelIR(int n_layers)>;
+
+    static ArchRegistry& instance() {
+        static ArchRegistry reg;
+        return reg;
+    }
+
+    void register_arch(const std::string& arch_name, BuilderFn fn) {
+        builders_[arch_name] = std::move(fn);
+    }
+
+    bool build(const std::string& arch_name, int n_layers, ModelIR& out_ir) const {
+        auto it = builders_.find(arch_name);
+        if (it == builders_.end()) return false;
+        out_ir = it->second(n_layers);
+        return true;
+    }
+
+private:
+    std::unordered_map<std::string, BuilderFn> builders_;
+};
+
+struct ArchRegistrar {
+    ArchRegistrar(const char* arch_name, ArchRegistry::BuilderFn fn) {
+        ArchRegistry::instance().register_arch(arch_name, std::move(fn));
+    }
+};
+
+#define LLMCC_CONCAT_IMPL(a, b) a##b
+#define LLMCC_CONCAT(a, b) LLMCC_CONCAT_IMPL(a, b)
+#define LLMCC_REGISTER_ARCH(ARCH_NAME, BUILDER_FN) \
+    static ::llmcc::ArchRegistrar LLMCC_CONCAT(_llmcc_arch_reg_, __LINE__)(ARCH_NAME, BUILDER_FN)
+
+// ============================================================================
+// 3. C++ `>>` 声明式构图 DSL（支持任意动态槽位）
+// ============================================================================
 struct GraphBuilder;
 
 struct Slot {
@@ -86,18 +128,13 @@ struct GraphBuilder {
     ModelIR ir;
     int     current_layer = -1;
 
+    // 仅保留标准输入/输出入口槽位，其余中间槽位全部通过 var("...") 按需创建
     Slot tokens{this, "tokens"};
-    Slot x{this, "x"};
-    Slot xb{this, "xb"};
-    Slot xb2{this, "xb2"};
-    Slot q{this, "q"};
-    Slot k{this, "k"};
-    Slot v{this, "v"};
-    Slot hb{this, "hb"};
-    Slot hb2{this, "hb2"};
     Slot logits{this, "logits"};
 
     explicit GraphBuilder(const std::string& arch) { ir.arch_name = arch; }
+
+    Slot var(const std::string& name) { return Slot{this, name}; }
 
     void emit(OpNode node) {
         node.layer_idx = current_layer;
@@ -158,45 +195,9 @@ inline Slot operator>>(const PendingOp<SwiGLUDesc>& p, const Slot& out) {
     return out;
 }
 
-// 原地残差连接: g.xb2 >> residual_add(g.x);
 inline Slot operator>>(const Slot& src, const ResidualDesc& desc) {
     src.graph->emit({OpType::RESIDUAL_ADD, -1, desc.target_slot, src.name, "", desc.target_slot, "", ""});
     return Slot{src.graph, desc.target_slot};
-}
-
-inline ModelIR ModelIR::from_qwen2(int n_layers) {
-    GraphBuilder g("qwen2");
-
-    g.tokens >> embedding("token_embd.weight") >> g.x;
-
-    g.for_each_layer(n_layers, [&](int l) {
-        auto L = [&](const char* s) { return GraphBuilder::layer_name(l, s); };
-
-        // Attention Block
-        g.x   >> rmsnorm(L("attn_norm.weight")) >> g.xb;
-        g.xb  >> linear(L("attn_q.weight"), L("attn_q.bias")) >> g.q;
-        g.xb  >> linear(L("attn_k.weight"), L("attn_k.bias")) >> g.k;
-        g.xb  >> linear(L("attn_v.weight"), L("attn_v.bias")) >> g.v;
-        g.q   >> rope_neox() >> g.q;
-        g.k   >> rope_neox() >> g.k;
-        g.q   >> gqa_attention(g.k, g.v) >> g.xb;
-        g.xb  >> linear(L("attn_output.weight")) >> g.xb2;
-        g.xb2 >> residual_add(g.x);
-
-        // FFN Block (SwiGLU)
-        g.x   >> rmsnorm(L("ffn_norm.weight")) >> g.xb;
-        g.xb  >> linear(L("ffn_gate.weight")) >> g.hb;
-        g.xb  >> linear(L("ffn_up.weight"))   >> g.hb2;
-        g.hb2 >> swiglu(g.hb) >> g.hb;
-        g.hb  >> linear(L("ffn_down.weight")) >> g.xb;
-        g.xb  >> residual_add(g.x);
-    });
-
-    // Final RMSNorm + LM Head (若 output.weight 不存在则后端自动回退到 token_embd.weight)
-    g.x >> rmsnorm("output_norm.weight") >> g.x;
-    g.x >> linear("output.weight") >> g.logits;
-
-    return g.ir;
 }
 
 } // namespace llmcc

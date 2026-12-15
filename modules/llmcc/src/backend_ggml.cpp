@@ -188,103 +188,15 @@ public:
         ggml_set_input(inp_pos);
         ggml_set_input(kq_mask);
 
-        std::unordered_map<std::string, ggml_tensor*> slots;
-        slots["tokens"] = inp_tokens;
+        ExecCtx ectx{ctx, gf, inp_pos, kq_mask, n_tokens, n_past, head_dim, kv_dim, {}};
+        ectx.slots["tokens"] = inp_tokens;
 
-        auto get_w = [&](const std::string& wname) -> ggml_tensor* {
-            auto it = weights_.find(wname);
-            if (it != weights_.end()) return it->second;
-            // Qwen2.5-0.5B 词表共享：若无 output.weight 则回退 token_embd.weight
-            if (wname == "output.weight") {
-                auto emb = weights_.find("token_embd.weight");
-                if (emb != weights_.end()) return emb->second;
-            }
-            return nullptr;
-        };
-
-        // 2. 将 ModelIR 逐节点编译为 ggml 计算图
+        // 2. 通过编译期模板分发将 ModelIR 编译为 ggml 计算图
         for (const auto& node : ir.ops) {
-            switch (node.op) {
-                case OpType::EMBEDDING: {
-                    ggml_tensor* w = get_w(node.weight);
-                    slots[node.out] = ggml_get_rows(ctx, w, slots[node.in0]);
-                    break;
-                }
-                case OpType::RMS_NORM: {
-                    ggml_tensor* w = get_w(node.weight);
-                    ggml_tensor* t = ggml_rms_norm(ctx, slots[node.in0], cfg_.rms_eps);
-                    slots[node.out] = ggml_mul(ctx, t, w);
-                    break;
-                }
-                case OpType::LINEAR: {
-                    ggml_tensor* w = get_w(node.weight);
-                    ggml_tensor* t = ggml_mul_mat(ctx, w, slots[node.in0]);
-                    if (!node.bias.empty()) {
-                        ggml_tensor* b = get_w(node.bias);
-                        if (b) t = ggml_add(ctx, t, b);
-                    }
-                    slots[node.out] = t;
-                    break;
-                }
-                case OpType::ROPE_NEOX: {
-                    ggml_tensor* in = slots[node.in0];
-                    int n_h = static_cast<int>(in->ne[0]) / head_dim;
-                    ggml_tensor* v3 = ggml_reshape_3d(ctx, in, head_dim, n_h, n_tokens);
-                    slots[node.out] = ggml_rope_ext(
-                        ctx, v3, inp_pos, nullptr,
-                        head_dim, GGML_ROPE_TYPE_NEOX, 0,
-                        cfg_.rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-                    break;
-                }
-                case OpType::GQA_ATTENTION: {
-                    const int l = node.layer_idx;
-                    ggml_tensor* q_cur = slots[node.in0]; // [head_dim, n_head, n_tokens]
-                    ggml_tensor* k_cur = slots[node.in1]; // [head_dim, n_head_kv, n_tokens]
-                    ggml_tensor* v_cur = slots[node.in2]; // [kv_dim, n_tokens]
-
-                    // 写入 KV Cache
-                    ggml_tensor* k_flat = ggml_reshape_2d(ctx, k_cur, kv_dim, n_tokens);
-                    ggml_tensor* k_dst  = ggml_view_2d(ctx, k_cache_[l], kv_dim, n_tokens,
-                                                       k_cache_[l]->nb[1],
-                                                       static_cast<size_t>(n_past) * k_cache_[l]->nb[1]);
-                    ggml_tensor* v_dst  = ggml_view_2d(ctx, v_cache_[l], kv_dim, n_tokens,
-                                                       v_cache_[l]->nb[1],
-                                                       static_cast<size_t>(n_past) * v_cache_[l]->nb[1]);
-                    ggml_build_forward_expand(gf, ggml_cpy(ctx, k_flat, k_dst));
-                    ggml_build_forward_expand(gf, ggml_cpy(ctx, v_cur, v_dst));
-
-                    // 读取 [0 .. n_past + n_tokens) 的完整 K, V
-                    const int n_kv = n_past + n_tokens;
-                    ggml_tensor* k_all = ggml_view_3d(ctx, k_cache_[l], head_dim, cfg_.n_head_kv, n_kv,
-                                                      head_dim * sizeof(float), k_cache_[l]->nb[1], 0);
-                    k_all = ggml_permute(ctx, k_all, 0, 2, 1, 3); // [head_dim, n_kv, n_head_kv]
-
-                    ggml_tensor* q_perm = ggml_permute(ctx, q_cur, 0, 2, 1, 3); // [head_dim, n_tokens, n_head]
-                    ggml_tensor* kq     = ggml_mul_mat(ctx, k_all, q_perm);     // [n_kv, n_tokens, n_head]
-                    kq = ggml_soft_max_ext(ctx, kq, kq_mask, 1.0f / std::sqrt(static_cast<float>(head_dim)), 0.0f);
-
-                    ggml_tensor* v_all = ggml_view_3d(ctx, v_cache_[l], head_dim, cfg_.n_head_kv, n_kv,
-                                                      head_dim * sizeof(float), v_cache_[l]->nb[1], 0);
-                    v_all = ggml_cont(ctx, ggml_permute(ctx, v_all, 1, 2, 0, 3)); // [n_kv, head_dim, n_head_kv]
-
-                    ggml_tensor* kqv = ggml_mul_mat(ctx, v_all, kq); // [head_dim, n_tokens, n_head]
-                    kqv = ggml_permute(ctx, kqv, 0, 2, 1, 3);        // [head_dim, n_head, n_tokens]
-                    slots[node.out] = ggml_reshape_2d(ctx, ggml_cont(ctx, kqv), cfg_.n_embd, n_tokens);
-                    break;
-                }
-                case OpType::SWIGLU: {
-                    ggml_tensor* gate = ggml_silu(ctx, slots[node.in0]);
-                    slots[node.out]   = ggml_mul(ctx, gate, slots[node.in1]);
-                    break;
-                }
-                case OpType::RESIDUAL_ADD: {
-                    slots[node.out] = ggml_add(ctx, slots[node.in0], slots[node.in1]);
-                    break;
-                }
-            }
+            dispatch_op(*this, node, ectx);
         }
 
-        ggml_tensor* logits_all = slots["logits"]; // [n_vocab, n_tokens]
+        ggml_tensor* logits_all = ectx.slots["logits"]; // [n_vocab, n_tokens]
         // 仅取最后一个 token 的 logits
         ggml_tensor* logits_last = ggml_view_1d(ctx, logits_all, cfg_.n_vocab,
                                                 static_cast<size_t>(n_tokens - 1) * logits_all->nb[1]);
@@ -318,6 +230,99 @@ public:
 
         ggml_free(ctx);
         return true;
+    }
+
+    struct ExecCtx {
+        ggml_context*                                 ctx;
+        ggml_cgraph*                                  gf;
+        ggml_tensor*                                  inp_pos;
+        ggml_tensor*                                  kq_mask;
+        int                                           n_tokens;
+        int                                           n_past;
+        int                                           head_dim;
+        int                                           kv_dim;
+        std::unordered_map<std::string, ggml_tensor*> slots;
+    };
+
+    ggml_tensor* get_weight(const std::string& wname) const {
+        auto it = weights_.find(wname);
+        if (it != weights_.end()) return it->second;
+        if (wname == "output.weight") {
+            auto emb = weights_.find("token_embd.weight");
+            if (emb != weights_.end()) return emb->second;
+        }
+        return nullptr;
+    }
+
+    // 以下 op_* 方法由 LLMCC_OP_LIST 强制检查，缺一不可
+    void op_EMBEDDING(const OpNode& node, ExecCtx& c) {
+        c.slots[node.out] = ggml_get_rows(c.ctx, get_weight(node.weight), c.slots[node.in0]);
+    }
+
+    void op_RMS_NORM(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* t = ggml_rms_norm(c.ctx, c.slots[node.in0], cfg_.rms_eps);
+        c.slots[node.out] = ggml_mul(c.ctx, t, get_weight(node.weight));
+    }
+
+    void op_LINEAR(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* t = ggml_mul_mat(c.ctx, get_weight(node.weight), c.slots[node.in0]);
+        if (!node.bias.empty()) {
+            if (ggml_tensor* b = get_weight(node.bias)) t = ggml_add(c.ctx, t, b);
+        }
+        c.slots[node.out] = t;
+    }
+
+    void op_ROPE_NEOX(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* in = c.slots[node.in0];
+        int n_h = static_cast<int>(in->ne[0]) / c.head_dim;
+        ggml_tensor* v3 = ggml_reshape_3d(c.ctx, in, c.head_dim, n_h, c.n_tokens);
+        c.slots[node.out] = ggml_rope_ext(
+            c.ctx, v3, c.inp_pos, nullptr,
+            c.head_dim, GGML_ROPE_TYPE_NEOX, 0,
+            cfg_.rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    }
+
+    void op_GQA_ATTENTION(const OpNode& node, ExecCtx& c) {
+        const int l = node.layer_idx;
+        ggml_tensor* q_cur = c.slots[node.in0];
+        ggml_tensor* k_cur = c.slots[node.in1];
+        ggml_tensor* v_cur = c.slots[node.in2];
+
+        ggml_tensor* k_flat = ggml_reshape_2d(c.ctx, k_cur, c.kv_dim, c.n_tokens);
+        ggml_tensor* k_dst  = ggml_view_2d(c.ctx, k_cache_[l], c.kv_dim, c.n_tokens,
+                                           k_cache_[l]->nb[1],
+                                           static_cast<size_t>(c.n_past) * k_cache_[l]->nb[1]);
+        ggml_tensor* v_dst  = ggml_view_2d(c.ctx, v_cache_[l], c.kv_dim, c.n_tokens,
+                                           v_cache_[l]->nb[1],
+                                           static_cast<size_t>(c.n_past) * v_cache_[l]->nb[1]);
+        ggml_build_forward_expand(c.gf, ggml_cpy(c.ctx, k_flat, k_dst));
+        ggml_build_forward_expand(c.gf, ggml_cpy(c.ctx, v_cur, v_dst));
+
+        const int n_kv = c.n_past + c.n_tokens;
+        ggml_tensor* k_all = ggml_view_3d(c.ctx, k_cache_[l], c.head_dim, cfg_.n_head_kv, n_kv,
+                                          c.head_dim * sizeof(float), k_cache_[l]->nb[1], 0);
+        k_all = ggml_permute(c.ctx, k_all, 0, 2, 1, 3);
+
+        ggml_tensor* q_perm = ggml_permute(c.ctx, q_cur, 0, 2, 1, 3);
+        ggml_tensor* kq     = ggml_mul_mat(c.ctx, k_all, q_perm);
+        kq = ggml_soft_max_ext(c.ctx, kq, c.kq_mask, 1.0f / std::sqrt(static_cast<float>(c.head_dim)), 0.0f);
+
+        ggml_tensor* v_all = ggml_view_3d(c.ctx, v_cache_[l], c.head_dim, cfg_.n_head_kv, n_kv,
+                                          c.head_dim * sizeof(float), v_cache_[l]->nb[1], 0);
+        v_all = ggml_cont(c.ctx, ggml_permute(c.ctx, v_all, 1, 2, 0, 3));
+
+        ggml_tensor* kqv = ggml_mul_mat(c.ctx, v_all, kq);
+        kqv = ggml_permute(c.ctx, kqv, 0, 2, 1, 3);
+        c.slots[node.out] = ggml_reshape_2d(c.ctx, ggml_cont(c.ctx, kqv), cfg_.n_embd, c.n_tokens);
+    }
+
+    void op_SWIGLU(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* gate = ggml_silu(c.ctx, c.slots[node.in0]);
+        c.slots[node.out] = ggml_mul(c.ctx, gate, c.slots[node.in1]);
+    }
+
+    void op_RESIDUAL_ADD(const OpNode& node, ExecCtx& c) {
+        c.slots[node.out] = ggml_add(c.ctx, c.slots[node.in0], c.slots[node.in1]);
     }
 
 private:

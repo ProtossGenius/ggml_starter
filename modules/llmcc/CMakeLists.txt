@@ -19,6 +19,12 @@ endif()
 
 add_library(llmcc STATIC ${LLMCC_SOURCES})
 
+# 架构注册文件通过 INTERFACE 挂载，确保链接可执行文件时静态注册不会被裁剪
+target_sources(llmcc
+    INTERFACE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch_qwen2.cpp
+)
+
 target_include_directories(llmcc
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
