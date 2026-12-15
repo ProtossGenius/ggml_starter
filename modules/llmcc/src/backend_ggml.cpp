@@ -82,7 +82,8 @@ public:
         cfg_.rope_base = get_kv_float(gctx, cfg_.arch + ".rope.freq_base", 1000000.0f);
         cfg_.bos_id    = get_kv_int(gctx, "tokenizer.ggml.bos_token_id", 151643);
         cfg_.eos_id    = get_kv_int(gctx, "tokenizer.ggml.eos_token_id", 151645);
-        cfg_.n_ctx     = max_ctx;
+        // 向上对齐到 32，便于 Flash Attention 掩码与静态图对齐
+        cfg_.n_ctx     = ((max_ctx + 31) / 32) * 32;
 
         // 2. 解析词表
         int64_t tok_key = gguf_find_key(gctx, "tokenizer.ggml.tokens");
@@ -112,15 +113,15 @@ public:
             gguf_free(gctx);
             return false;
         }
-        const size_t data_offset = gguf_get_data_offset(gctx);
-        const int64_t n_tensors  = gguf_get_n_tensors(gctx);
+        const size_t  data_offset = gguf_get_data_offset(gctx);
+        const int64_t n_tensors   = gguf_get_n_tensors(gctx);
         std::vector<uint8_t> staging;
 
         for (int64_t i = 0; i < n_tensors; ++i) {
-            const char*   tname = gguf_get_tensor_name(gctx, i);
-            ggml_tensor*  t     = ggml_get_tensor(weight_ctx_, tname);
-            const size_t  nbytes = ggml_nbytes(t);
-            const size_t  off    = data_offset + gguf_get_tensor_offset(gctx, i);
+            const char*  tname  = gguf_get_tensor_name(gctx, i);
+            ggml_tensor* t      = ggml_get_tensor(weight_ctx_, tname);
+            const size_t nbytes = ggml_nbytes(t);
+            const size_t off    = data_offset + gguf_get_tensor_offset(gctx, i);
 
             staging.resize(nbytes);
             std::fseek(fp, static_cast<long>(off), SEEK_SET);
@@ -136,7 +137,7 @@ public:
         std::fclose(fp);
         gguf_free(gctx);
 
-        // 4. 在同一后端分配 KV Cache（F32，形状 [head_dim * n_head_kv, n_ctx] 每层）
+        // 4. 优化 2：在 GPU 上分配 F16 KV Cache（显存带宽减半）
         const int head_dim = cfg_.n_embd / cfg_.n_head;
         const int kv_dim   = head_dim * cfg_.n_head_kv;
 
@@ -149,13 +150,14 @@ public:
         k_cache_.resize(cfg_.n_layer);
         v_cache_.resize(cfg_.n_layer);
         for (int l = 0; l < cfg_.n_layer; ++l) {
-            k_cache_[l] = ggml_new_tensor_2d(kv_ctx_, GGML_TYPE_F32, kv_dim, cfg_.n_ctx);
-            v_cache_[l] = ggml_new_tensor_2d(kv_ctx_, GGML_TYPE_F32, kv_dim, cfg_.n_ctx);
+            k_cache_[l] = ggml_new_tensor_2d(kv_ctx_, GGML_TYPE_F16, kv_dim, cfg_.n_ctx);
+            v_cache_[l] = ggml_new_tensor_2d(kv_ctx_, GGML_TYPE_F16, kv_dim, cfg_.n_ctx);
         }
         kv_buf_ = ggml_backend_alloc_ctx_tensors(kv_ctx_, backend_);
         reset_kv();
 
-        allocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+        allocr_        = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+        decode_allocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
         return true;
     }
 
@@ -168,79 +170,24 @@ public:
                  int                         n_past,
                  std::vector<float>&         out_logits) override {
         const int n_tokens = static_cast<int>(tokens.size());
-        const int head_dim = cfg_.n_embd / cfg_.n_head;
-        const int kv_dim   = head_dim * cfg_.n_head_kv;
-
-        // 1. 创建本轮计算图元数据上下文
-        const size_t max_nodes = ir.ops.size() * 16 + 256;
-        ggml_init_params gparams = {
-            /* .mem_size   = */ ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false),
-            /* .mem_buffer = */ nullptr,
-            /* .no_alloc   = */ true,
-        };
-        ggml_context* ctx = ggml_init(gparams);
-        ggml_cgraph*  gf  = ggml_new_graph_custom(ctx, max_nodes, false);
-
-        ggml_tensor* inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
-        ggml_tensor* inp_pos    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
-        ggml_tensor* kq_mask    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past + n_tokens, n_tokens);
-        ggml_set_input(inp_tokens);
-        ggml_set_input(inp_pos);
-        ggml_set_input(kq_mask);
-
-        ExecCtx ectx{ctx, gf, inp_pos, kq_mask, n_tokens, n_past, head_dim, kv_dim, {}};
-        ectx.slots["tokens"] = inp_tokens;
-
-        // 2. 通过编译期模板分发将 ModelIR 编译为 ggml 计算图
-        for (const auto& node : ir.ops) {
-            dispatch_op(*this, node, ectx);
+        if (n_tokens == 1) {
+            return execute_decode_cached(ir, tokens[0], n_past, out_logits);
         }
-
-        ggml_tensor* logits_all = ectx.slots["logits"]; // [n_vocab, n_tokens]
-        // 仅取最后一个 token 的 logits
-        ggml_tensor* logits_last = ggml_view_1d(ctx, logits_all, cfg_.n_vocab,
-                                                static_cast<size_t>(n_tokens - 1) * logits_all->nb[1]);
-        ggml_set_output(logits_last);
-        ggml_build_forward_expand(gf, logits_last);
-
-        // 3. 分配图显存并填充输入（含因果掩码）
-        ggml_gallocr_alloc_graph(allocr_, gf);
-
-        std::vector<int32_t> pos_data(n_tokens);
-        for (int i = 0; i < n_tokens; ++i) pos_data[i] = n_past + i;
-
-        const int n_kv = n_past + n_tokens;
-        std::vector<float> mask_data(static_cast<size_t>(n_kv) * n_tokens, 0.0f);
-        for (int i = 0; i < n_tokens; ++i) {
-            for (int j = n_past + i + 1; j < n_kv; ++j) {
-                mask_data[static_cast<size_t>(i) * n_kv + j] = -INFINITY;
-            }
-        }
-
-        ggml_backend_tensor_set(inp_tokens, tokens.data(), 0, ggml_nbytes(inp_tokens));
-        ggml_backend_tensor_set(inp_pos, pos_data.data(), 0, ggml_nbytes(inp_pos));
-        ggml_backend_tensor_set(kq_mask, mask_data.data(), 0, ggml_nbytes(kq_mask));
-
-        // 4. 在 GPU 上一次性执行整张计算图
-        ggml_backend_graph_compute(backend_, gf);
-
-        out_logits.resize(cfg_.n_vocab);
-        ggml_backend_tensor_get(logits_last, out_logits.data(), 0,
-                                static_cast<size_t>(cfg_.n_vocab) * sizeof(float));
-
-        ggml_free(ctx);
-        return true;
+        return execute_prefill(ir, tokens, n_past, out_logits);
     }
 
     struct ExecCtx {
         ggml_context*                                 ctx;
         ggml_cgraph*                                  gf;
         ggml_tensor*                                  inp_pos;
+        ggml_tensor*                                  inp_pos_i64;
         ggml_tensor*                                  kq_mask;
         int                                           n_tokens;
         int                                           n_past;
+        int                                           n_kv_view; // 读取 KV Cache 的长度
         int                                           head_dim;
         int                                           kv_dim;
+        bool                                          is_static_decode;
         std::unordered_map<std::string, ggml_tensor*> slots;
     };
 
@@ -265,7 +212,13 @@ public:
     }
 
     void op_LINEAR(const OpNode& node, ExecCtx& c) {
-        ggml_tensor* t = ggml_mul_mat(c.ctx, get_weight(node.weight), c.slots[node.in0]);
+        ggml_tensor* in = c.slots[node.in0];
+        // 优化 1：Prefill 阶段 LM Head 只对最后一个 token 做矩阵乘法，避免浪费 (n_tokens - 1) 倍计算
+        if (node.out == "logits" && c.n_tokens > 1) {
+            in = ggml_view_2d(c.ctx, in, in->ne[0], 1, in->nb[1],
+                              static_cast<size_t>(c.n_tokens - 1) * in->nb[1]);
+        }
+        ggml_tensor* t = ggml_mul_mat(c.ctx, get_weight(node.weight), in);
         if (!node.bias.empty()) {
             if (ggml_tensor* b = get_weight(node.bias)) t = ggml_add(c.ctx, t, b);
         }
@@ -284,36 +237,45 @@ public:
 
     void op_GQA_ATTENTION(const OpNode& node, ExecCtx& c) {
         const int l = node.layer_idx;
-        ggml_tensor* q_cur = c.slots[node.in0];
-        ggml_tensor* k_cur = c.slots[node.in1];
-        ggml_tensor* v_cur = c.slots[node.in2];
-
+        ggml_tensor* q_cur  = c.slots[node.in0]; // [head_dim, n_head, n_tokens]
+        ggml_tensor* k_cur  = c.slots[node.in1]; // [head_dim, n_head_kv, n_tokens]
+        ggml_tensor* v_cur  = c.slots[node.in2]; // [kv_dim, n_tokens]
         ggml_tensor* k_flat = ggml_reshape_2d(c.ctx, k_cur, c.kv_dim, c.n_tokens);
-        ggml_tensor* k_dst  = ggml_view_2d(c.ctx, k_cache_[l], c.kv_dim, c.n_tokens,
-                                           k_cache_[l]->nb[1],
-                                           static_cast<size_t>(c.n_past) * k_cache_[l]->nb[1]);
-        ggml_tensor* v_dst  = ggml_view_2d(c.ctx, v_cache_[l], c.kv_dim, c.n_tokens,
-                                           v_cache_[l]->nb[1],
-                                           static_cast<size_t>(c.n_past) * v_cache_[l]->nb[1]);
-        ggml_build_forward_expand(c.gf, ggml_cpy(c.ctx, k_flat, k_dst));
-        ggml_build_forward_expand(c.gf, ggml_cpy(c.ctx, v_cur, v_dst));
 
-        const int n_kv = c.n_past + c.n_tokens;
-        ggml_tensor* k_all = ggml_view_3d(c.ctx, k_cache_[l], c.head_dim, cfg_.n_head_kv, n_kv,
-                                          c.head_dim * sizeof(float), k_cache_[l]->nb[1], 0);
-        k_all = ggml_permute(c.ctx, k_all, 0, 2, 1, 3);
+        // 写入 F16 KV Cache
+        if (c.is_static_decode) {
+            // 优化 3：Decode 静态图通过 ggml_set_rows 按运行时 pos 动态写入，图结构完全固定
+            ggml_build_forward_expand(c.gf, ggml_set_rows(c.ctx, k_cache_[l], k_flat, c.inp_pos_i64));
+            ggml_build_forward_expand(c.gf, ggml_set_rows(c.ctx, v_cache_[l], v_cur,  c.inp_pos_i64));
+        } else {
+            ggml_tensor* k_dst = ggml_view_2d(c.ctx, k_cache_[l], c.kv_dim, c.n_tokens,
+                                              k_cache_[l]->nb[1],
+                                              static_cast<size_t>(c.n_past) * k_cache_[l]->nb[1]);
+            ggml_tensor* v_dst = ggml_view_2d(c.ctx, v_cache_[l], c.kv_dim, c.n_tokens,
+                                              v_cache_[l]->nb[1],
+                                              static_cast<size_t>(c.n_past) * v_cache_[l]->nb[1]);
+            ggml_build_forward_expand(c.gf, ggml_cpy(c.ctx, k_flat, k_dst));
+            ggml_build_forward_expand(c.gf, ggml_cpy(c.ctx, v_cur,  v_dst));
+        }
 
-        ggml_tensor* q_perm = ggml_permute(c.ctx, q_cur, 0, 2, 1, 3);
-        ggml_tensor* kq     = ggml_mul_mat(c.ctx, k_all, q_perm);
-        kq = ggml_soft_max_ext(c.ctx, kq, c.kq_mask, 1.0f / std::sqrt(static_cast<float>(c.head_dim)), 0.0f);
+        // 优化 2 & 4：使用 ggml_flash_attn_ext 直接消费 F16 K/V 视图，彻底消除 v_all 转置拷贝
+        const size_t head_stride = static_cast<size_t>(c.head_dim) * ggml_type_size(GGML_TYPE_F16);
+        ggml_tensor* k_all = ggml_view_3d(c.ctx, k_cache_[l], c.head_dim, cfg_.n_head_kv, c.n_kv_view,
+                                          head_stride, k_cache_[l]->nb[1], 0);
+        k_all = ggml_permute(c.ctx, k_all, 0, 2, 1, 3); // [head_dim, n_kv_view, n_head_kv]
 
-        ggml_tensor* v_all = ggml_view_3d(c.ctx, v_cache_[l], c.head_dim, cfg_.n_head_kv, n_kv,
-                                          c.head_dim * sizeof(float), v_cache_[l]->nb[1], 0);
-        v_all = ggml_cont(c.ctx, ggml_permute(c.ctx, v_all, 1, 2, 0, 3));
+        ggml_tensor* v_all = ggml_view_3d(c.ctx, v_cache_[l], c.head_dim, cfg_.n_head_kv, c.n_kv_view,
+                                          head_stride, v_cache_[l]->nb[1], 0);
+        v_all = ggml_permute(c.ctx, v_all, 0, 2, 1, 3); // [head_dim, n_kv_view, n_head_kv]
 
-        ggml_tensor* kqv = ggml_mul_mat(c.ctx, v_all, kq);
-        kqv = ggml_permute(c.ctx, kqv, 0, 2, 1, 3);
-        c.slots[node.out] = ggml_reshape_2d(c.ctx, ggml_cont(c.ctx, kqv), cfg_.n_embd, c.n_tokens);
+        ggml_tensor* q_perm = ggml_permute(c.ctx, q_cur, 0, 2, 1, 3); // [head_dim, n_tokens, n_head]
+        ggml_tensor* kqv = ggml_flash_attn_ext(
+            c.ctx, q_perm, k_all, v_all, c.kq_mask,
+            1.0f / std::sqrt(static_cast<float>(c.head_dim)), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_prec(kqv, GGML_PREC_F32);
+
+        // ggml_flash_attn_ext 输出形状已为 [head_dim, n_head, n_tokens]
+        c.slots[node.out] = ggml_reshape_2d(c.ctx, kqv, cfg_.n_embd, c.n_tokens);
     }
 
     void op_SWIGLU(const OpNode& node, ExecCtx& c) {
@@ -326,15 +288,150 @@ public:
     }
 
 private:
+    // Prefill 路径（动态长度 n_tokens > 1）
+    bool execute_prefill(const ModelIR&              ir,
+                         const std::vector<int32_t>& tokens,
+                         int                         n_past,
+                         std::vector<float>&         out_logits) {
+        const int n_tokens = static_cast<int>(tokens.size());
+        const int head_dim = cfg_.n_embd / cfg_.n_head;
+        const int kv_dim   = head_dim * cfg_.n_head_kv;
+        const int n_kv     = n_past + n_tokens;
+
+        const size_t max_nodes = ir.ops.size() * 16 + 256;
+        ggml_init_params gparams = {
+            /* .mem_size   = */ ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false),
+            /* .mem_buffer = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        ggml_context* ctx = ggml_init(gparams);
+        ggml_cgraph*  gf  = ggml_new_graph_custom(ctx, max_nodes, false);
+
+        ggml_tensor* inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        ggml_tensor* inp_pos    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        ggml_tensor* kq_mask    = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tokens);
+        ggml_set_input(inp_tokens);
+        ggml_set_input(inp_pos);
+        ggml_set_input(kq_mask);
+
+        ExecCtx ectx{ctx, gf, inp_pos, nullptr, kq_mask, n_tokens, n_past, n_kv, head_dim, kv_dim, false, {}};
+        ectx.slots["tokens"] = inp_tokens;
+
+        for (const auto& node : ir.ops) {
+            dispatch_op(*this, node, ectx);
+        }
+
+        // op_LINEAR 已经对 logits 做了最后 token 切片，这里直接作为输出
+        ggml_tensor* logits_last = ectx.slots["logits"];
+        ggml_set_output(logits_last);
+        ggml_build_forward_expand(gf, logits_last);
+
+        ggml_gallocr_alloc_graph(allocr_, gf);
+
+        std::vector<int32_t> pos_data(n_tokens);
+        for (int i = 0; i < n_tokens; ++i) pos_data[i] = n_past + i;
+
+        const ggml_fp16_t zero_f16 = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t ninf_f16 = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<ggml_fp16_t> mask_data(static_cast<size_t>(n_kv) * n_tokens, zero_f16);
+        for (int i = 0; i < n_tokens; ++i) {
+            for (int j = n_past + i + 1; j < n_kv; ++j) {
+                mask_data[static_cast<size_t>(i) * n_kv + j] = ninf_f16;
+            }
+        }
+
+        ggml_backend_tensor_set(inp_tokens, tokens.data(), 0, ggml_nbytes(inp_tokens));
+        ggml_backend_tensor_set(inp_pos, pos_data.data(), 0, ggml_nbytes(inp_pos));
+        ggml_backend_tensor_set(kq_mask, mask_data.data(), 0, ggml_nbytes(kq_mask));
+
+        ggml_backend_graph_compute(backend_, gf);
+
+        out_logits.resize(cfg_.n_vocab);
+        ggml_backend_tensor_get(logits_last, out_logits.data(), 0,
+                                static_cast<size_t>(cfg_.n_vocab) * sizeof(float));
+
+        ggml_free(ctx);
+        return true;
+    }
+
+    // 优化 3：Decode 静态图缓存路径（n_tokens == 1，支持 CUDA Graph 复用）
+    bool execute_decode_cached(const ModelIR&      ir,
+                               int32_t             token,
+                               int                 n_past,
+                               std::vector<float>& out_logits) {
+        if (!decode_gf_) {
+            const int head_dim = cfg_.n_embd / cfg_.n_head;
+            const int kv_dim   = head_dim * cfg_.n_head_kv;
+            const size_t max_nodes = ir.ops.size() * 16 + 256;
+
+            ggml_init_params gparams = {
+                /* .mem_size   = */ ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false),
+                /* .mem_buffer = */ nullptr,
+                /* .no_alloc   = */ true,
+            };
+            decode_ctx_ = ggml_init(gparams);
+            decode_gf_  = ggml_new_graph_custom(decode_ctx_, max_nodes, false);
+
+            decode_inp_tokens_  = ggml_new_tensor_1d(decode_ctx_, GGML_TYPE_I32, 1);
+            decode_inp_pos_     = ggml_new_tensor_1d(decode_ctx_, GGML_TYPE_I32, 1);
+            decode_inp_pos_i64_ = ggml_new_tensor_1d(decode_ctx_, GGML_TYPE_I64, 1);
+            decode_kq_mask_     = ggml_new_tensor_2d(decode_ctx_, GGML_TYPE_F16, cfg_.n_ctx, 1);
+            ggml_set_input(decode_inp_tokens_);
+            ggml_set_input(decode_inp_pos_);
+            ggml_set_input(decode_inp_pos_i64_);
+            ggml_set_input(decode_kq_mask_);
+
+            ExecCtx ectx{decode_ctx_, decode_gf_, decode_inp_pos_, decode_inp_pos_i64_,
+                         decode_kq_mask_, 1, 0, cfg_.n_ctx, head_dim, kv_dim, true, {}};
+            ectx.slots["tokens"] = decode_inp_tokens_;
+
+            for (const auto& node : ir.ops) {
+                dispatch_op(*this, node, ectx);
+            }
+
+            decode_logits_ = ectx.slots["logits"];
+            ggml_set_output(decode_logits_);
+            ggml_build_forward_expand(decode_gf_, decode_logits_);
+
+            ggml_gallocr_alloc_graph(decode_allocr_, decode_gf_);
+            decode_mask_host_.resize(cfg_.n_ctx);
+        }
+
+        const int32_t pos32 = n_past;
+        const int64_t pos64 = n_past;
+        const ggml_fp16_t zero_f16 = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t ninf_f16 = ggml_fp32_to_fp16(-INFINITY);
+        for (int j = 0; j < cfg_.n_ctx; ++j) {
+            decode_mask_host_[j] = (j <= n_past) ? zero_f16 : ninf_f16;
+        }
+
+        ggml_backend_tensor_set(decode_inp_tokens_, &token, 0, sizeof(int32_t));
+        ggml_backend_tensor_set(decode_inp_pos_, &pos32, 0, sizeof(int32_t));
+        ggml_backend_tensor_set(decode_inp_pos_i64_, &pos64, 0, sizeof(int64_t));
+        ggml_backend_tensor_set(decode_kq_mask_, decode_mask_host_.data(), 0,
+                                static_cast<size_t>(cfg_.n_ctx) * sizeof(ggml_fp16_t));
+
+        ggml_backend_graph_compute(backend_, decode_gf_);
+
+        out_logits.resize(cfg_.n_vocab);
+        ggml_backend_tensor_get(decode_logits_, out_logits.data(), 0,
+                                static_cast<size_t>(cfg_.n_vocab) * sizeof(float));
+        return true;
+    }
+
     void release() {
-        if (allocr_)     { ggml_gallocr_free(allocr_);         allocr_     = nullptr; }
-        if (kv_buf_)     { ggml_backend_buffer_free(kv_buf_);  kv_buf_     = nullptr; }
-        if (kv_ctx_)     { ggml_free(kv_ctx_);                 kv_ctx_     = nullptr; }
-        if (weight_buf_) { ggml_backend_buffer_free(weight_buf_); weight_buf_ = nullptr; }
-        if (weight_ctx_) { ggml_free(weight_ctx_);             weight_ctx_ = nullptr; }
+        if (decode_ctx_)    { ggml_free(decode_ctx_);                decode_ctx_    = nullptr; }
+        decode_gf_ = nullptr;
+        if (decode_allocr_) { ggml_gallocr_free(decode_allocr_);     decode_allocr_ = nullptr; }
+        if (allocr_)        { ggml_gallocr_free(allocr_);            allocr_        = nullptr; }
+        if (kv_buf_)        { ggml_backend_buffer_free(kv_buf_);     kv_buf_        = nullptr; }
+        if (kv_ctx_)        { ggml_free(kv_ctx_);                    kv_ctx_        = nullptr; }
+        if (weight_buf_)    { ggml_backend_buffer_free(weight_buf_); weight_buf_    = nullptr; }
+        if (weight_ctx_)    { ggml_free(weight_ctx_);                weight_ctx_    = nullptr; }
         weights_.clear();
         k_cache_.clear();
         v_cache_.clear();
+        decode_mask_host_.clear();
     }
 
     ggml_backend_t        backend_    = nullptr;
@@ -343,6 +440,17 @@ private:
     ggml_context*         kv_ctx_     = nullptr;
     ggml_backend_buffer_t kv_buf_     = nullptr;
     ggml_gallocr_t        allocr_     = nullptr;
+
+    // Decode 静态图缓存
+    ggml_context*            decode_ctx_         = nullptr;
+    ggml_cgraph*             decode_gf_          = nullptr;
+    ggml_gallocr_t           decode_allocr_      = nullptr;
+    ggml_tensor*             decode_inp_tokens_  = nullptr;
+    ggml_tensor*             decode_inp_pos_     = nullptr;
+    ggml_tensor*             decode_inp_pos_i64_ = nullptr;
+    ggml_tensor*             decode_kq_mask_     = nullptr;
+    ggml_tensor*             decode_logits_      = nullptr;
+    std::vector<ggml_fp16_t> decode_mask_host_;
 
     ModelConfig                                   cfg_;
     std::unordered_map<std::string, ggml_tensor*> weights_;
