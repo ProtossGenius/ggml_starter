@@ -21,8 +21,11 @@ add_executable(app src/main.cpp)
 target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(app PRIVATE ggml_env)
 
-# 4. Qwen2.5 原生 GGML vs llmcc 一致性验证程序
+# 4. Qwen2.5 原生 GGML vs llmcc 一致性验证与性能基准程序
 if(LLMCC_BACKEND STREQUAL "GGML")
     add_executable(verify_qwen src/verify_qwen.cpp)
     target_link_libraries(verify_qwen PRIVATE llmcc ggml)
+
+    add_executable(bench_llmcc src/bench_llmcc.cpp)
+    target_link_libraries(bench_llmcc PRIVATE llmcc ggml)
 endif()

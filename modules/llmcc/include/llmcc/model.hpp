@@ -27,6 +27,9 @@ public:
     std::vector<int32_t> encode(const String& text) const;
     String               decode_token(int32_t token_id) const;
 
+    // 清空 KV Cache
+    void reset_kv();
+
     // 执行单次 Prefill/Decode 并返回最后 token 的 logits（用于数值精度对齐测试）
     bool forward_tokens(const std::vector<int32_t>& tokens, int n_past, std::vector<float>& out_logits);
 

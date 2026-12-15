@@ -94,6 +94,10 @@ String Model::decode_token(int32_t token_id) const {
     return out;
 }
 
+void Model::reset_kv() {
+    if (backend_) backend_->reset_kv();
+}
+
 bool Model::forward_tokens(const std::vector<int32_t>& tokens, int n_past, std::vector<float>& out_logits) {
     return backend_->execute(ir_, tokens, n_past, out_logits);
 }
